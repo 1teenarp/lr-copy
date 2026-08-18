@@ -1,0 +1,24 @@
+# lr-copy example configuration.
+# Omitted fields use defaults. Any field here is a fallback that CLI flags
+# override when explicitly provided.
+
+source: "/media/SD_CARD"
+destination: "/home/user/Pictures"
+
+strategy:
+  # When false (default), the built-in structure is used:
+  #   <destination>/<YYYY>/<YYYY-MM-DD>/<name>.<ext>
+  enabled: true
+  # Tokens: {{BASE}} {{YYYY}} {{YYYY-MM}} {{YYYY-MM-DD}}
+  structure: "{{BASE}}/{{YYYY}}/{{YYYY-MM-DD}}"
+  prefix: ""
+  suffix: ""
+
+file_types:
+  images: [".jpg", ".jpeg", ".png", ".tif", ".tiff", ".dng", ".cr2", ".nef", ".arw", ".heic", ".gif", ".bmp", ".webp"]
+  videos: [".mp4", ".mov", ".m4v", ".avi", ".mkv"]
+
+dedupe:
+  mode: "skip"   # skip | replace | rename | ask
+
+workers: 8
