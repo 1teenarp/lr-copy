@@ -1,0 +1,7 @@
+# Build output
+/lr-copy
+/dist/
+
+# Go
+*.test
+*.out
