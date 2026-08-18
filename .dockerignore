@@ -1,0 +1,5 @@
+.git/
+*.md
+lr-copy
+dist/
+.gitkeep

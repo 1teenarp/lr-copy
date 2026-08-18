@@ -1,0 +1,33 @@
+# lr-copy on Unraid via Docker Compose.
+#
+# Adjust the volumes and the destination to match your Unraid setup:
+#   - /mnt/disks          : Unassigned Devices USB mounts (read source)
+#   - /mnt/user/Backups   : your NAS destination share
+#
+# The container starts automatically with Unraid (restart: unless-stopped).
+# To auto-import when a USB is plugged in, add the on-mount script from
+# deploy/usb-trigger.sh to Unassigned Devices -> Scripting.
+
+services:
+  lr-copy:
+    build:
+      context: .
+      args:
+        GIT_REF: main
+    image: ghcr.io/1teenarp/lr-copy:latest
+    container_name: lr-copy
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - TZ=UTC
+    volumes:
+      - /mnt/disks:/mnt/disks
+      - /mnt/user/Backups:/mnt/user/Backups
+    # Default destination used when a request omits one.
+    command:
+      - serve
+      - --listen
+      - ":8080"
+      - --destination
+      - "/mnt/user/Backups/Cameras"

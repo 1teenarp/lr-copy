@@ -1,34 +1,35 @@
 // Command lr-copy imports photographs/videos from external media into a
 // date-based library, reading EXIF capture dates and deduplicating conflicts.
+//
+// It also exposes a lightweight HTTP API ("lr-copy serve") so a host script
+// (e.g. an Unraid "disk mounted" hook) can trigger imports.
 package main
 
 import (
 	"bufio"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/1teenarp/lr-copy/internal/config"
 	"github.com/1teenarp/lr-copy/internal/copy"
-	"github.com/1teenarp/lr-copy/internal/exif"
-	"github.com/1teenarp/lr-copy/internal/path"
-	"github.com/1teenarp/lr-copy/internal/preview"
-	"github.com/1teenarp/lr-copy/internal/scanner"
+	"github.com/1teenarp/lr-copy/internal/importer"
+	"github.com/1teenarp/lr-copy/internal/server"
 	"github.com/1teenarp/lr-copy/internal/wizard"
 )
-
-type planItem struct {
-	job copy.Job
-	dst string
-}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout))
 }
 
 func run(args []string, in *os.File, out *os.File) int {
+	if len(args) > 0 && args[0] == "serve" {
+		return runServe(args[1:], out)
+	}
+
 	fs := flag.NewFlagSet("lr-copy", flag.ContinueOnError)
 	fs.SetOutput(out)
 	source := fs.String("source", "", "source directory (external media)")
@@ -102,53 +103,28 @@ func run(args []string, in *os.File, out *os.File) int {
 		fs.Usage()
 		return 2
 	}
-	if err := requireFilesystemPath(cfg.Source, "--source"); err != nil {
-		fmt.Fprintf(out, "error: %v\n", err)
-		return 1
-	}
-	if err := requireFilesystemPath(cfg.Destination, "--destination"); err != nil {
-		fmt.Fprintf(out, "error: %v\n", err)
-		return 1
-	}
-	if info, err := os.Stat(cfg.Source); err != nil || !info.IsDir() {
-		fmt.Fprintf(out, "error: source %q is not a readable directory\n", cfg.Source)
-		return 1
-	}
 
-	files, err := scanner.Scan(cfg.Source, cfg.AllExtensions())
+	// Preview first (dry-run) to show what would be imported.
+	preview, err := importer.Run(cfg, importer.Options{
+		Mode:    mode,
+		Workers: cfg.Workers,
+		DryRun:  true,
+		Verbose: cfg.Verbose,
+		In:      in,
+		Out:     out,
+	})
 	if err != nil {
-		fmt.Fprintf(out, "error: scan: %v\n", err)
+		fmt.Fprintf(out, "error: %v\n", err)
 		return 1
 	}
-	if len(files) == 0 {
+	if preview.Files == 0 {
 		fmt.Fprintf(out, "no matching files found in %q\n", cfg.Source)
 		return 0
 	}
-
-	plan, usedFallback := buildPlan(cfg, files)
-	var totalBytes int64
-	for _, it := range plan {
-		totalBytes += it.job.Size
-	}
-
-	pv := previewFiles(cfg, plan, mode)
-	added := preview.Counts{}
-	for _, f := range pv {
-		switch f.Status {
-		case preview.StatusReplaced:
-			added.Replaced++
-		case preview.StatusSkipped:
-			added.Skipped++
-		default:
-			added.New++
-		}
-	}
-
 	fmt.Fprintf(out, "\nFound %d files (~%s), %d without EXIF date (used file mtime)\n",
-		len(plan), humanBytes(totalBytes), usedFallback)
-	fmt.Fprint(out, preview.Render(cfg.Destination, pv))
-	fmt.Fprintf(out, "Summary: +%d added (%d new, %d replaced), %d skipped\n",
-		added.Added(), added.New, added.Replaced, added.Skipped)
+		preview.Files, humanBytes(preview.TotalBytes), preview.UsedFallback)
+	fmt.Fprint(out, preview.Preview)
+	fmt.Fprintf(out, "Summary: %s\n", preview.Summary)
 
 	if cfg.DryRun {
 		fmt.Fprintf(out, "\n[dry-run] no files were copied.\n")
@@ -156,14 +132,14 @@ func run(args []string, in *os.File, out *os.File) int {
 	}
 
 	if !cfg.NoConfirm {
-		if !confirm(in, out, len(plan)) {
+		if !confirm(in, out, preview.Files) {
 			fmt.Fprintf(out, "aborted.\n")
 			return 0
 		}
 	}
 
 	start := time.Now()
-	rep := copy.Execute(planJobs(plan), copy.Options{
+	res, err := importer.Run(cfg, importer.Options{
 		Mode:    mode,
 		Workers: cfg.Workers,
 		DryRun:  false,
@@ -171,19 +147,42 @@ func run(args []string, in *os.File, out *os.File) int {
 		In:      in,
 		Out:     out,
 	})
-	fmt.Fprint(out, reportString(rep, len(plan), time.Since(start)))
+	if err != nil {
+		fmt.Fprintf(out, "error: %v\n", err)
+		return 1
+	}
+	fmt.Fprint(out, reportString(res.Report, res.Files, time.Since(start)))
 	return 0
 }
 
-// requireFilesystemPath rejects URI-style values (e.g. smb://, afp://,
-// nfs://, file://) that are not real filesystem paths. Go's os package cannot
-// address SMB/NFS shares by URL; users must use the mounted path instead.
-func requireFilesystemPath(p, flag string) error {
-	i := strings.Index(p, "://")
-	if i > 0 {
-		return fmt.Errorf("%s %q is a URL (scheme %q), not a filesystem path - mount the share first and pass the mounted path, e.g. /Volumes/Gringotts/Backups/Cameras/x-t4", flag, p, p[:i])
+// runServe starts the HTTP API server.
+func runServe(args []string, out *os.File) int {
+	fs := flag.NewFlagSet("lr-copy serve", flag.ContinueOnError)
+	fs.SetOutput(out)
+	listen := fs.String("listen", ":8080", "HTTP listen address")
+	dest := fs.String("destination", "", "default destination base directory")
+	configPath := fs.String("config", "lr-copy.yaml", "path to YAML config file")
+	if err := fs.Parse(args); err != nil {
+		return 2
 	}
-	return nil
+
+	cfg, err := loadConfig(*configPath)
+	if err != nil {
+		fmt.Fprintf(out, "error: %v\n", err)
+		return 1
+	}
+	if *dest != "" {
+		cfg.Destination = *dest
+	}
+	cfg.Normalize()
+
+	srv := server.New(cfg)
+	fmt.Fprintf(out, "lr-copy serving on %s (default destination: %s)\n", *listen, cfg.Destination)
+	if err := http.ListenAndServe(*listen, srv.Handler()); err != nil {
+		fmt.Fprintf(out, "error: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 // loadConfig loads the config file if it exists (explicit path errors out).
@@ -192,69 +191,6 @@ func loadConfig(cfgPath string) (*config.Config, error) {
 		return config.Default(), nil
 	}
 	return config.Load(cfgPath)
-}
-
-// buildPlan reads EXIF for each file and computes its destination.
-func buildPlan(cfg *config.Config, files []string) ([]planItem, int) {
-	plan := make([]planItem, 0, len(files))
-	usedFallback := 0
-	for _, f := range files {
-		info, err := os.Stat(f)
-		if err != nil {
-			continue
-		}
-		date, found, err := exif.CaptureDate(f, info.ModTime())
-		if err != nil {
-			continue
-		}
-		if !found {
-			usedFallback++
-		}
-		name, ext := path.SplitBase(f)
-		dst := path.TargetPath(cfg, date, name, ext)
-		plan = append(plan, planItem{
-			job: copy.Job{Src: f, Dst: dst, Size: info.Size(), Info: info},
-			dst: dst,
-		})
-	}
-	return plan, usedFallback
-}
-
-func planJobs(plan []planItem) []copy.Job {
-	jobs := make([]copy.Job, 0, len(plan))
-	for _, it := range plan {
-		jobs = append(jobs, it.job)
-	}
-	return jobs
-}
-
-// previewFiles converts the plan into preview files with a status determined
-// by whether the destination already exists and the dedupe mode.
-func previewFiles(cfg *config.Config, plan []planItem, mode copy.Mode) []preview.File {
-	files := make([]preview.File, 0, len(plan))
-	for _, it := range plan {
-		rel := strings.TrimPrefix(strings.TrimPrefix(it.dst, cfg.Destination), "/")
-		files = append(files, preview.File{Rel: rel, Status: planStatus(it.dst, mode)})
-	}
-	return files
-}
-
-// planStatus decides the operation for a destination given the dedupe mode.
-func planStatus(dst string, mode copy.Mode) preview.Status {
-	_, err := os.Lstat(dst)
-	exists := err == nil
-	if !exists {
-		return preview.StatusNew
-	}
-	switch mode {
-	case copy.Replace:
-		return preview.StatusReplaced
-	case copy.Rename:
-		// A renamed conflict still writes a new file into the subtree.
-		return preview.StatusNew
-	default: // skip, and ask (conflicts are prompted at runtime)
-		return preview.StatusSkipped
-	}
 }
 
 func confirm(in *os.File, out *os.File, n int) bool {

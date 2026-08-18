@@ -56,6 +56,39 @@ lr-copy --source /media/SD_CARD --destination ~/Pictures --dry-run
 | `--extensions`      | Comma-separated file types to import             | *(defaults)*   |
 | `--verbose`         | Log every file copied                            | `false`        |
 
+### HTTP server (auto-import / Unraid)
+
+`lr-copy serve` runs a lightweight HTTP API so a host script (e.g. an Unraid
+"USB mounted" hook) can trigger imports:
+
+```bash
+lr-copy serve --listen :8080 --destination /mnt/user/Backups/Cameras
+```
+
+| Method | Path     | Description |
+|--------|----------|-------------|
+| GET  | `/status` | Server + last import status (JSON) |
+| POST | `/import` | Run an import (JSON body) |
+
+```bash
+# Preview without copying:
+curl -s -X POST localhost:8080/import \
+  -d '{"source":"/mnt/disks/MyUSB","destination":"/mnt/user/Backups/Cameras","dry_run":true}'
+
+# Actually import:
+curl -s -X POST localhost:8080/import \
+  -d '{"source":"/mnt/disks/MyUSB","destination":"/mnt/user/Backups/Cameras","dedupe":"skip"}'
+```
+
+Body fields: `source`, `destination` (optional — falls back to the server
+default), `dry_run`, `dedupe`, `workers`, `verbose`. Only one import runs at a
+time (concurrent requests get HTTP 409).
+
+See [`deploy/README.md`](deploy/README.md) for a full **Unraid** deployment
+guide: a `Dockerfile` + `docker-compose.yml` build/run the container, and an
+Unassigned Devices **on-mount script** (`deploy/usb-trigger.sh`) auto-imports
+USB drives when they're plugged in.
+
 ---
 
 ## Configuration
@@ -117,7 +150,7 @@ dedupe:
 
 ```
 .
-├── main.go                 # entrypoint: flag parsing + orchestration
+├── main.go                 # entrypoint: CLI + "serve" HTTP subcommand
 ├── lr-copy.example.yaml    # example config (optional)
 ├── go.mod                  # Go module github.com/1teenarp/lr-copy
 ├── internal/
@@ -127,8 +160,12 @@ dedupe:
 │   ├── exif/               # EXIF capture-date extraction (+ mtime fallback)
 │   ├── path/               # destination path & naming computation
 │   ├── preview/            # dry-run/pre-commit tree renderer
-│   └── copy/               # kernel copy_file_range copy + worker pool + dedupe
-└── testdata/               # fixtures used by the tests
+│   ├── importer/           # shared import pipeline (scan -> plan -> copy)
+│   ├── server/             # lightweight HTTP API (status + trigger import)
+│   └── copy/               # exact copy + worker pool + dedupe
+├── deploy/                 # Unraid deployment (Dockerfile, compose, scripts)
+├── Dockerfile              # multi-stage container build
+└── docker-compose.yml      # Unraid compose example
 ```
 
 ## Roadmap
@@ -142,7 +179,9 @@ dedupe:
 - [x] Dedupe modes: skip / replace / rename / ask (with batch all)
 - [x] Interactive wizard for custom strategy
 - [x] Dry-run preview tree
-- [x] Tests (scanner, path, preview, copy, exif) + end-to-end verification
+- [x] HTTP `serve` API (status + trigger import)
+- [x] Unraid deployment (Dockerfile, compose, USB-trigger script)
+- [x] Tests (scanner, path, preview, copy, exif, server) + end-to-end verification
 - [ ] (Later) Preview thumbnails, import collections, watches
 
 ---
